@@ -9,6 +9,10 @@ argv[1] is the framing: "line" or "length". Methods:
   stderr    -> writes a line to stderr, result "ok"
   die       -> exits without answering
   shutdown  -> result null; "exit" notification ends the process
+  subscriptions/listen -> sends an acknowledgment frame, then answers only
+            after a notifications/cancelled arrives
+  progress  -> sends notifications/progress, then result "done"
+  pingback  -> sends a server ping request, result = its reply
 """
 import json, sys, time
 
@@ -70,6 +74,18 @@ while True:
         sys.stderr.write("diagnostic é line\n")
         sys.stderr.flush()
         send({"jsonrpc": "2.0", "id": rid, "result": "ok"})
+    elif method == "subscriptions/listen":
+        send({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+              "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": "sub-1"}}})
+        while True:
+            nxt = read()
+            if nxt is None or nxt.get("method") == "notifications/cancelled":
+                break
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "progress":
+        send({"jsonrpc": "2.0", "method": "notifications/progress",
+              "params": {"progress": 1}})
+        send({"jsonrpc": "2.0", "id": rid, "result": "done"})
     elif method == "die":
         sys.exit(3)
     elif method == "shutdown":
