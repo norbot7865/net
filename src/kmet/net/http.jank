@@ -221,14 +221,22 @@ namespace kmet::net::native_http {
 (defn- await-headers! [{:keys [process dir] :as stream} opts]
   (let [timeout (:headers-timeout opts)
         deadline (when timeout (+ (concurrent/monotonic-ms) timeout))
-        follow? (not (contains? #{false :never} (:follow-redirects opts)))]
+        follow? (not (contains? #{false :never} (:follow-redirects opts)))
+        headers! #(parse-headers (cpp/kmet.net.native_http.text (str dir "/headers") 1048576) follow?)]
     (loop []
       (when (cancelled? stream) (fail! "HTTP request cancelled" {:cancelled? true}))
-      (if-let [headers (parse-headers (cpp/kmet.net.native_http.text (str dir "/headers") 1048576) follow?)]
+      (if-let [headers (headers!)]
         headers
         (cond
+          ;; curl can write the response headers and exit between one read
+          ;; of the file and the liveness check, so a dead process gets one
+          ;; final read before the failure is declared
           (not (process/alive? process))
-          (do (throw-result! (finish! stream false)) (fail! "missing HTTP response headers" {}))
+          (if-let [headers (headers!)]
+            headers
+            (do (throw-result! (finish! stream false))
+                (fail! "missing HTTP response headers" {:curl-stderr (try (cpp/kmet.net.native_http.text (str dir "/stderr") 65536)
+                                                                        (catch :default _ ""))})))
           (and deadline (>= (concurrent/monotonic-ms) deadline))
           (fail! "HTTP response headers timed out" {:timeout :headers})
           :else (do (pause!) (recur)))))))
