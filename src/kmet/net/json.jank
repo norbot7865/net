@@ -1,0 +1,739 @@
+(ns kmet.net.json
+  "ClojureNative JSON codec: the kmet.net.json boundary for jank. The
+   JVM/Babashka twin is json.clj (clojure.data.json behind the same two
+   functions).
+
+   jank's bundled clojure.data.json is not used: it wraps integers past
+   int64, writes NaN as null, drops key namespaces and cannot escape.
+   This codec is a recursive-descent reader and a writer in C++ that
+   follow clojure.data.json 2.5 (grammar, error messages, BigInt on
+   overflow, Java-style double text, U+2028/U+2029 escaping).
+
+   See the README for native limitations.")
+
+(cpp/raw "#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <locale.h>
+#include <stdexcept>
+#include <string>
+#include <jank/runtime/context.hpp>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/core/seq.hpp>
+#include <jank/runtime/core/to_string.hpp>
+#include <jank/runtime/obj/big_integer.hpp>
+#include <jank/runtime/obj/keyword.hpp>
+#include <jank/runtime/obj/number.hpp>
+#include <jank/runtime/obj/persistent_array_map.hpp>
+#include <jank/runtime/obj/persistent_string.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
+#include <jank/runtime/obj/symbol.hpp>
+
+namespace kmet::net::json_native {
+  using namespace jank::runtime;
+
+  struct json_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
+  inline object_ref outcome(long long const status, object_ref const v) {
+    return make_box<obj::persistent_vector>(std::in_place, make_box(status), v);
+  }
+
+  inline std::string std_of(jtl::immutable_string const &s) {
+    return std::string{ s.data(), s.size() };
+  }
+
+  inline void append_utf8(std::string &out, unsigned long cp) {
+    if(cp < 0x80) {
+      out += static_cast<char>(cp);
+    } else if(cp < 0x800) {
+      out += static_cast<char>(0xC0 | (cp >> 6));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if(cp < 0x10000) {
+      out += static_cast<char>(0xE0 | (cp >> 12));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | (cp >> 18));
+      out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+  }
+
+  /* ---------------------------------------------------------------- reader */
+
+  struct reader {
+    std::string const &s;
+    size_t i{ 0 };
+    object_ref key_fn;
+
+    int next_char() {
+      if(i >= s.size()) {
+        return -1;
+      }
+      return static_cast<unsigned char>(s[i++]);
+    }
+
+    void unread() { --i; }
+
+    /* Skips JSON whitespace (tab, newline, return, space) only. */
+    int next_token() {
+      for(;;) {
+        int const c{ next_char() };
+        if(c == 9 || c == 10 || c == 13 || c == 32) {
+          continue;
+        }
+        return c;
+      }
+    }
+
+    std::string char_text(int const c) {
+      std::string out;
+      out += static_cast<char>(c);
+      if(c >= 0xC0) {
+        size_t const extra{ c >= 0xF0 ? 3u : (c >= 0xE0 ? 2u : 1u) };
+        for(size_t k{ 0 }; k < extra && i + k < s.size(); ++k) {
+          out += s[i + k];
+        }
+      }
+      return out;
+    }
+
+    static bool digit(int const c) { return c >= '0' && c <= '9'; }
+
+    [[noreturn]] void bad_number() { throw json_error{ \"JSON error (invalid number literal)\" }; }
+
+    object_ref read_number() {
+      size_t const start{ i };
+      bool decimal{ false };
+      int c{ next_char() };
+      if(c == '-') {
+        c = next_char();
+      }
+      if(c == '0') {
+        c = next_char();
+      } else if(c >= '1' && c <= '9') {
+        do {
+          c = next_char();
+        } while(digit(c));
+      } else {
+        bad_number();
+      }
+      /* Here: the integer part is done; c is the next char (or -1). */
+      if(c == '.') {
+        decimal = true;
+        c = next_char();
+        if(!digit(c)) {
+          bad_number();
+        }
+        do {
+          c = next_char();
+        } while(digit(c));
+      }
+      if(c == 'e' || c == 'E') {
+        decimal = true;
+        c = next_char();
+        if(c == '-' || c == '+') {
+          c = next_char();
+        }
+        if(!digit(c)) {
+          bad_number();
+        }
+        do {
+          c = next_char();
+        } while(digit(c));
+      }
+      if(c == -1) {
+        /* consumed nothing past the end */
+      } else if(c == 9 || c == 10 || c == 13 || c == 32 || c == ',' || c == ']' || c == '}') {
+        unread();
+      } else {
+        bad_number();
+      }
+      std::string const text{ s.substr(start, i - start) };
+      if(decimal) {
+        // strtod_l handles overflow/underflow and is independent of LC_NUMERIC.
+        static locale_t const c_locale{ newlocale(LC_NUMERIC_MASK, \"C\", nullptr) };
+        if(!c_locale) {
+          throw json_error{ \"JSON error (cannot initialize numeric locale)\" };
+        }
+        return make_box(strtod_l(text.c_str(), nullptr, c_locale));
+      }
+      long long v{};
+      auto const [ptr, ec]{ std::from_chars(text.data(), text.data() + text.size(), v) };
+      if(ec == std::errc{} && ptr == text.data() + text.size()) {
+        return make_box(v);
+      }
+      return make_box<obj::big_integer>(jtl::immutable_string{ text.data(), text.size() });
+    }
+
+    unsigned long read_hex4() {
+      unsigned long v{};
+      for(int k{ 0 }; k < 4; ++k) {
+        int const c{ next_char() };
+        if(c < 0) {
+          throw json_error{ \"JSON error (end-of-file inside Unicode character escape)\" };
+        }
+        int d;
+        if(c >= '0' && c <= '9') {
+          d = c - '0';
+        } else if(c >= 'a' && c <= 'f') {
+          d = c - 'a' + 10;
+        } else if(c >= 'A' && c <= 'F') {
+          d = c - 'A' + 10;
+        } else {
+          throw json_error{ \"JSON error (invalid Unicode escape)\" };
+        }
+        v = v * 16 + static_cast<unsigned long>(d);
+      }
+      return v;
+    }
+
+    /* After a \\u escape: combine a high surrogate with a directly following
+       \\uDC00.. low one. A lone surrogate becomes ? (what the JVM yields when
+       it later encodes the string as UTF-8). */
+    void read_unicode_escape(std::string &out) {
+      unsigned long const u{ read_hex4() };
+      if(u >= 0xD800 && u <= 0xDBFF) {
+        if(i + 1 < s.size() && s[i] == '\\\\' && s[i + 1] == 'u') {
+          size_t const save{ i };
+          i += 2;
+          unsigned long const lo{ read_hex4() };
+          if(lo >= 0xDC00 && lo <= 0xDFFF) {
+            append_utf8(out, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00));
+            return;
+          }
+          i = save;
+        }
+        out += '?';
+      } else if(u >= 0xDC00 && u <= 0xDFFF) {
+        out += '?';
+      } else {
+        append_utf8(out, u);
+      }
+    }
+
+    /* Called after the opening quote. */
+    std::string read_string_text() {
+      std::string out;
+      for(;;) {
+        int const c{ next_char() };
+        if(c < 0) {
+          throw json_error{ \"JSON error (end-of-file inside string)\" };
+        }
+        if(c == '\"') {
+          return out;
+        }
+        if(c != '\\\\') {
+          out += static_cast<char>(c);
+          continue;
+        }
+        int const e{ next_char() };
+        if(e < 0) {
+          throw json_error{ \"JSON error (end-of-file inside escaped char)\" };
+        }
+        switch(e) {
+          case '\"': out += '\"'; break;
+          case '\\\\': out += '\\\\'; break;
+          case '/': out += '/'; break;
+          case 'b': out += '\\b'; break;
+          case 'f': out += '\\f'; break;
+          case 'n': out += '\\n'; break;
+          case 'r': out += '\\r'; break;
+          case 't': out += '\\t'; break;
+          case 'u': read_unicode_escape(out); break;
+          default: throw json_error{ \"JSON error (invalid escape): \" + char_text(e) };
+        }
+      }
+    }
+
+    bool expect(char const *rest) {
+      for(; *rest != 0; ++rest) {
+        if(next_char() != *rest) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    object_ref read_array(unsigned depth) {
+      object_ref v{ transient(obj::persistent_vector::empty()) };
+      int c{ next_token() };
+      if(c == ']') {
+        return persistent(v);
+      }
+      if(c == ',') {
+        throw json_error{ \"JSON error (invalid array)\" };
+      }
+      if(c == -1) {
+        throw json_error{ \"JSON error (EOF in array)\" };
+      }
+      unread();
+      for(;;) {
+        v = conj_in_place(v, read_value(depth));
+        c = next_token();
+        if(c == ']') {
+          return persistent(v);
+        }
+        if(c == ',') {
+          continue;
+        }
+        if(c == -1) {
+          throw json_error{ \"JSON error (EOF in array)\" };
+        }
+        throw json_error{ \"JSON error (invalid array)\" };
+      }
+    }
+
+    /* Answers false at a closing brace, else leaves the key in out. */
+    bool read_key(std::string &out) {
+      int const c{ next_token() };
+      if(c == '\"') {
+        out = read_string_text();
+        if(next_token() != ':') {
+          throw json_error{ \"JSON error (missing `:` in object)\" };
+        }
+        return true;
+      }
+      if(c == '}') {
+        return false;
+      }
+      if(c == -1) {
+        throw json_error{ \"JSON error (EOF in object)\" };
+      }
+      throw json_error{ \"JSON error (non-string key in object), found `\" + char_text(c)
+                        + \"`, expected `\\\"`\" };
+    }
+
+    object_ref read_object(unsigned depth) {
+      object_ref m{ transient(obj::persistent_array_map::empty()) };
+      bool any{ false };
+      std::string key;
+      while(read_key(key)) {
+        object_ref k{ make_box(key) };
+        if(key_fn.is_some()) {
+          k = key_fn.call(k);
+        }
+        m = assoc_in_place(m, k, read_value(depth));
+        any = true;
+        int const c{ next_token() };
+        if(c == ',') {
+          continue;
+        }
+        if(c == '}') {
+          return persistent(m);
+        }
+        if(c == -1) {
+          throw json_error{ \"JSON error (EOF in object)\" };
+        }
+        throw json_error{ \"JSON error (missing entry in object)\" };
+      }
+      if(any) {
+        throw json_error{ \"JSON error empty entry in object is not allowed\" };
+      }
+      return persistent(m);
+    }
+
+    object_ref read_value(unsigned depth = 0) {
+      if(depth > 512) {
+        throw json_error{ \"JSON error (maximum nesting depth exceeded)\" };
+      }
+      int const c{ next_token() };
+      if(c == '-' || digit(c)) {
+        unread();
+        return read_number();
+      }
+      switch(c) {
+        case '\"': return make_box(read_string_text());
+        case 'n':
+          if(expect(\"ull\")) {
+            return jank_nil;
+          }
+          throw json_error{ \"JSON error (expected null)\" };
+        case 't':
+          if(expect(\"rue\")) {
+            return make_box(true);
+          }
+          throw json_error{ \"JSON error (expected true)\" };
+        case 'f':
+          if(expect(\"alse\")) {
+            return make_box(false);
+          }
+          throw json_error{ \"JSON error (expected false)\" };
+        case '{': return read_object(depth + 1);
+        case '[': return read_array(depth + 1);
+        default: break;
+      }
+      if(c < 0) {
+        throw json_error{ \"JSON error (end-of-file)\" };
+      }
+      throw json_error{ \"JSON error (unexpected character): \" + char_text(c) };
+    }
+  };
+
+  /* Answers [0 value] or [1 message]. Text after the first value is ignored,
+     like clojure.data.json. */
+  inline object_ref parse(std::string const &text, object_ref const key_fn) {
+    try {
+      reader r{ text, 0, key_fn };
+      return outcome(0, r.read_value());
+    } catch(json_error const &e) {
+      return outcome(1, make_box(std::string{ e.what() }));
+    }
+  }
+
+  /* ---------------------------------------------------------------- writer */
+
+  struct writer {
+    std::string out;
+    bool indent;
+    bool escape_unicode;
+    bool escape_slash;
+    bool escape_js;
+    object_ref key_fn;
+    object_ref value_fn;
+
+    /* Small integers and reals are NaN-tagged immediates; expect_object
+       would dereference them as pointers. */
+    static long long small_int(object_ref const o) {
+      if(detail::is_tagged_small_int(o.raw())) {
+        return detail::as_integer(o.raw());
+      }
+      return static_cast<obj::small_integer *>(o.ptr())->data;
+    }
+
+    static double small_real(object_ref const o) {
+      if(detail::is_tagged_small_real(o.raw())) {
+        return detail::as_real(o.raw());
+      }
+      return static_cast<obj::small_real *>(o.ptr())->data;
+    }
+
+    void hex4(unsigned long const u) {
+      static char const digits[]{ \"0123456789abcdef\" };
+      out += \"\\\\u\";
+      out += digits[(u >> 12) & 15];
+      out += digits[(u >> 8) & 15];
+      out += digits[(u >> 4) & 15];
+      out += digits[u & 15];
+    }
+
+    void write_string(std::string const &s) {
+      out += '\"';
+      size_t i{ 0 };
+      while(i < s.size()) {
+        unsigned char const c{ static_cast<unsigned char>(s[i]) };
+        if(c < 128) {
+          ++i;
+          switch(c) {
+            case '\"': out += \"\\\\\\\"\"; break;
+            case '\\\\': out += \"\\\\\\\\\"; break;
+            case '/': out += escape_slash ? \"\\\\/\" : \"/\"; break;
+            case '\\b': out += \"\\\\b\"; break;
+            case '\\f': out += \"\\\\f\"; break;
+            case '\\n': out += \"\\\\n\"; break;
+            case '\\r': out += \"\\\\r\"; break;
+            case '\\t': out += \"\\\\t\"; break;
+            default:
+              if(c < 32) {
+                hex4(c);
+              } else {
+                out += static_cast<char>(c);
+              }
+          }
+          continue;
+        }
+        /* Decode one UTF-8 sequence; malformed bytes count as U+FFFD. */
+        unsigned long cp{ 0xFFFD };
+        size_t len{ 1 };
+        if(c >= 0xC2 && c <= 0xDF && i + 1 < s.size() && (s[i + 1] & 0xC0) == 0x80) {
+          cp = ((c & 0x1Fu) << 6) | (s[i + 1] & 0x3Fu);
+          len = 2;
+        } else if(c >= 0xE0 && c <= 0xEF && i + 2 < s.size() && (s[i + 1] & 0xC0) == 0x80
+                  && (s[i + 2] & 0xC0) == 0x80) {
+          cp = ((c & 0x0Fu) << 12) | ((s[i + 1] & 0x3Fu) << 6) | (s[i + 2] & 0x3Fu);
+          len = 3;
+        } else if(c >= 0xF0 && c <= 0xF4 && i + 3 < s.size() && (s[i + 1] & 0xC0) == 0x80
+                  && (s[i + 2] & 0xC0) == 0x80 && (s[i + 3] & 0xC0) == 0x80) {
+          cp = ((c & 0x07u) << 18) | ((s[i + 1] & 0x3Fu) << 12) | ((s[i + 2] & 0x3Fu) << 6)
+            | (s[i + 3] & 0x3Fu);
+          len = 4;
+        }
+        if((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)
+           || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) {
+          throw json_error{ \"JSON error (invalid UTF-8 string)\" };
+        }
+        if(len == 1) {
+          throw json_error{ \"JSON error (invalid UTF-8 string)\" };
+        }
+        bool const js_separator{ cp == 0x2028 || cp == 0x2029 };
+        if(escape_unicode || (escape_js && js_separator)) {
+          if(cp >= 0x10000) {
+            unsigned long const v{ cp - 0x10000 };
+            hex4(0xD800 + (v >> 10));
+            hex4(0xDC00 + (v & 0x3FF));
+          } else {
+            hex4(cp);
+          }
+        } else {
+          out.append(s, i, len);
+        }
+        i += len;
+      }
+      out += '\"';
+    }
+
+    /* Java's Double.toString: shortest digits; plain notation for
+       1e-3 <= |d| < 1e7, else d.dddE<exp>. */
+    void write_double(double const d) {
+      if(std::isnan(d)) {
+        throw json_error{ \"JSON error: cannot write Double NaN\" };
+      }
+      if(std::isinf(d)) {
+        throw json_error{ \"JSON error: cannot write infinite Double\" };
+      }
+      if(d == 0.0) {
+        out += std::signbit(d) ? \"-0.0\" : \"0.0\";
+        return;
+      }
+      if(std::fabs(d) == 4.9e-324) {
+        out += d < 0 ? \"-4.9E-324\" : \"4.9E-324\";
+        return;
+      }
+      char buf[64];
+      auto const r{ std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::scientific) };
+      std::string const sci{ buf, r.ptr };
+      size_t const epos{ sci.find('e') };
+      std::string mant{ sci.substr(0, epos) };
+      int const exp{ std::atoi(sci.c_str() + epos + 1) };
+      bool const neg{ mant[0] == '-' };
+      if(neg) {
+        mant.erase(0, 1);
+        out += '-';
+      }
+      std::string digits;
+      for(char const ch : mant) {
+        if(ch != '.') {
+          digits += ch;
+        }
+      }
+      if(exp >= -3 && exp < 7) {
+        if(exp >= 0) {
+          size_t const int_len{ static_cast<size_t>(exp) + 1 };
+          while(digits.size() < int_len) {
+            digits += '0';
+          }
+          out += digits.substr(0, int_len);
+          out += '.';
+          out += digits.size() > int_len ? digits.substr(int_len) : std::string{ \"0\" };
+        } else {
+          out += \"0.\";
+          out.append(static_cast<size_t>(-exp - 1), '0');
+          out += digits;
+        }
+      } else {
+        out += digits[0];
+        out += '.';
+        out += digits.size() > 1 ? digits.substr(1) : std::string{ \"0\" };
+        out += 'E';
+        out += std::to_string(exp);
+      }
+    }
+
+    void newline(int const depth) {
+      out += '\\n';
+      out.append(static_cast<size_t>(depth) * 2, ' ');
+    }
+
+    static object_ref prepare_key(object_ref const k) {
+      if(k.get_type() != object_type::keyword) {
+        return k;
+      }
+      auto const kw{ expect_object<obj::keyword>(k) };
+      std::string const name{ std_of(kw->get_name()) };
+      std::string const ns{ std_of(kw->get_namespace()) };
+      return make_box(ns.empty() ? name : ns + \"/\" + name);
+    }
+
+    std::string key_text(object_ref key) {
+      if(key_fn.is_some()) {
+        key = key_fn.call(key);
+      } else if(key.is_nil()) {
+        throw json_error{ \"JSON object properties may not be nil\" };
+      } else if(key.get_type() == object_type::symbol) {
+        return std_of(expect_object<obj::symbol>(key)->get_name());
+      } else if(key.get_type() != object_type::persistent_string) {
+        return std_of(to_string(key));
+      }
+      if(key.get_type() != object_type::persistent_string) {
+        throw json_error{ \"JSON object keys must be strings\" };
+      }
+      return std_of(expect_object<obj::persistent_string>(key)->data);
+    }
+
+    void write_map(object_ref const m, int const depth) {
+      out += '{';
+      // Convert keyword keys before the callbacks and collapse collisions,
+      // as json.clj does when rebuilding each map.
+      object_ref normalized{ transient(obj::persistent_array_map::empty()) };
+      for(auto s{ seq(m) }; s.is_some(); s = next(s)) {
+        auto const entry{ first(s) };
+        normalized = assoc_in_place(normalized, prepare_key(first(entry)), first(next(entry)));
+      }
+      object_ref s{ seq(persistent(normalized)) };
+      bool const nonempty{ s.is_some() };
+      if(indent && nonempty) {
+        newline(depth + 1);
+      }
+      bool printed{ false };
+      for(; s.is_some(); s = next(s)) {
+        object_ref const entry{ first(s) };
+        object_ref const k{ first(entry) };
+        object_ref const v{ first(next(entry)) };
+        std::string const key{ key_text(k) };
+        object_ref val{ v };
+        if(value_fn.is_some()) {
+          val = value_fn.call(k, v);
+          if(val == value_fn) {
+            continue;
+          }
+        }
+        if(printed) {
+          out += ',';
+          if(indent) {
+            newline(depth + 1);
+          }
+        }
+        write_string(key);
+        out += ':';
+        if(indent) {
+          out += ' ';
+        }
+        write(val, depth + 1);
+        printed = true;
+      }
+      if(indent && nonempty) {
+        newline(depth);
+      }
+      out += '}';
+    }
+
+    void write_array(object_ref const a, int const depth) {
+      out += '[';
+      object_ref s{ seq(a) };
+      if(indent && s.is_some()) {
+        newline(depth + 1);
+      }
+      bool first_elem{ true };
+      for(; s.is_some(); s = next(s)) {
+        if(!first_elem) {
+          out += ',';
+          if(indent) {
+            newline(depth + 1);
+          }
+        }
+        first_elem = false;
+        write(first(s), depth + 1);
+      }
+      if(indent && seq(a).is_some()) {
+        newline(depth);
+      }
+      out += ']';
+    }
+
+    void write(object_ref const o, int const depth) {
+      if(depth > 512) {
+        throw json_error{ \"JSON error (maximum nesting depth exceeded)\" };
+      }
+      switch(o.get_type()) {
+        case object_type::nil: out += \"null\"; return;
+        case object_type::boolean: out += (expect_object<obj::boolean>(o)->data ? \"true\" : \"false\"); return;
+        case object_type::integer: out += std::to_string(expect_object<obj::integer>(o)->data); return;
+        case object_type::small_integer: out += std::to_string(small_int(o)); return;
+        case object_type::big_integer:
+        case object_type::big_decimal: out += std_of(to_string(o)); return;
+        case object_type::real: write_double(expect_object<obj::real>(o)->data); return;
+        case object_type::small_real: write_double(small_real(o)); return;
+        case object_type::ratio: write_double(expect_object<obj::ratio>(o)->to_real()); return;
+        case object_type::persistent_string: write_string(std_of(expect_object<obj::persistent_string>(o)->data)); return;
+        case object_type::keyword: write_string(std_of(expect_object<obj::keyword>(o)->get_name())); return;
+        case object_type::symbol: write_string(std_of(expect_object<obj::symbol>(o)->get_name())); return;
+        case object_type::uuid:
+        case object_type::inst: write_string(std_of(to_string(o))); return;
+        case object_type::persistent_array_map:
+        case object_type::persistent_hash_map:
+        case object_type::persistent_sorted_map: write_map(o, depth); return;
+        default: break;
+      }
+      if(is_seqable(o)) {
+        write_array(o, depth);
+        return;
+      }
+      throw json_error{ std::string{ \"Don't know how to write JSON of \" } + object_type_str(o.get_type()) };
+    }
+  };
+
+  /* Answers [0 json-string] or [1 message]. */
+  inline object_ref generate(object_ref const x,
+                             bool const indent,
+                             bool const escape_unicode,
+                             bool const escape_slash,
+                             bool const escape_js,
+                             object_ref const key_fn,
+                             object_ref const value_fn) {
+    try {
+      writer w{ {}, indent, escape_unicode, escape_slash, escape_js, key_fn, value_fn };
+      w.write(x, 0);
+      return outcome(0, make_box(w.out));
+    } catch(json_error const &e) {
+      return outcome(1, make_box(std::string{ e.what() }));
+    }
+  }
+}
+")
+
+(defn- throw-json!
+  [message]
+  (throw (ex-info message {:type :kmet.net.json/error})))
+
+(defn- ok
+  "Unwrap a [status value] answer from the C++ codec."
+  [[status v]]
+  (if (zero? status)
+    v
+    (throw-json! v)))
+
+(defn parse-string
+  "Parse the JSON string S into data. KEYWORDS? true converts object keys to
+   keywords; the default keeps strings. Integers beyond int64 become
+   BigInt, other numbers doubles. Text after the first value is ignored.
+   Malformed input throws ex-info whose message starts with \"JSON error\"."
+  ([s] (parse-string s false))
+  ([s keywords?]
+   (when-not (string? s)
+     (throw-json! "JSON error (input is not a string)"))
+   (ok (cpp/kmet.net.json_native.parse s (when keywords? keyword)))))
+
+(defn generate-string
+  "Encode X as compact JSON text. Options (a map, others ignored):
+     :indent true            two-space pretty printing
+     :escape-unicode true    write non-ASCII as \\uXXXX escapes (default false)
+     :escape-slash true      write / as an escaped slash (default false)
+     :escape-js-separators   escape U+2028 and U+2029 (default true)
+     :key-fn :value-fn       as clojure.data.json
+   Map keys: keywords write as ns/name, symbols by name, other keys by str;
+   a nil key throws. Keyword and symbol values write their name only."
+  ([x] (generate-string x nil))
+  ([x opts]
+   (let [opts (into {} (map (fn [[k v]] [(keyword k) v])) opts)]
+     (ok (cpp/kmet.net.json_native.generate
+          x
+          (boolean (:indent opts))
+          (boolean (:escape-unicode opts))
+          (boolean (:escape-slash opts))
+          (boolean (get opts :escape-js-separators true))
+          (get opts :key-fn)
+          (get opts :value-fn))))))

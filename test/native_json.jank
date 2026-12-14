@@ -1,0 +1,6 @@
+(require '[clojure.test :as test]
+         'kmet.net.json-contract)
+
+(let [result (test/run-tests 'kmet.net.json-contract)]
+  (when-not (and (pos? (:test result)) (test/successful? result))
+    (throw (ex-info "JSON contract failed" result))))

@@ -3,7 +3,8 @@
  :tasks
  {test {:doc "Run the net suite"
         :task (let [run-tests (requiring-resolve 'clojure.test/run-tests)
-                    nss '[kmet.net.test-http
+                    nss '[kmet.net.json-contract
+                          kmet.net.test-http
                           kmet.net.test-json
                           kmet.net.test-jsonrpc
                           kmet.net.test-jwt

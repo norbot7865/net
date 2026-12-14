@@ -38,6 +38,21 @@ The `:test` alias uses the sibling `../host` checkout.
 
 The JVM suite uses `clojure -M:test`.
 
+## ClojureNative JSON
+
+Run the shared JSON contract with `jank --module-path src:test run test/native_json.jank`
+(`bb test` also runs it). `kmet.net.json` preserves both arities of `parse-string`
+and `generate-string`, including exact large integers, UTF-8/Unicode escapes,
+keyword conversion, and the first-value parsing behavior of data.json.
+
+The native codec limits nesting to 512 to bound stack use. It replaces lone
+escaped UTF-16 surrogates with `?` because they cannot be represented in UTF-8.
+Map iteration order and edge-case double spellings can differ between hosts;
+serialized JSON should not be used as a canonical representation. The native
+writer supports `:indent`, `:escape-unicode`, `:escape-slash`,
+`:escape-js-separators`, `:key-fn` and `:value-fn`; JVM-specific hooks (such as
+Java date formatters and custom writer implementations) do not carry over.
+
 ## License
 
 Copyright © 2026 — present Marko Kocic <marko@euptera.com>
