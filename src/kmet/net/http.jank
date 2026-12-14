@@ -175,24 +175,31 @@ namespace kmet::net::native_http {
 (defn read-chunk!
   "Read up to 8192 bytes from a native :stream body, or nil at EOF. Chunks
    may split UTF-8 sequences. At most one reader per body. Throws on transport
-   failure, including timeouts and a truncated body."
-  [{:keys [process reading finished] :as stream}]
-  (when-not (compare-and-set! reading false true)
-    (throw (ex-info "HTTP stream already has a reader" {})))
-  (try
-    (loop []
-      (cond
-        (cancelled? stream) (throw-result! (finish! stream true))
-        (realized? finished) (throw-result! @finished)
-        :else
-        (let [n (cpp/kmet.net.native_http.ready (:out process))]
-          (cond
-            (neg? n) (do (finish! stream true) (fail! "cannot poll HTTP body" {}))
-            (zero? n) (recur)
-            :else (if-let [chunk (process/read-chunk! process :out)]
-                    chunk
-                    (throw-result! (finish! stream false)))))))
-    (finally (reset! reading false))))
+   failure, including whole-request timeouts and a truncated body. The
+   three-argument form adds an idle deadline and cancel signal; it returns
+   :timeout or :aborted on those conditions."
+  ([stream] (read-chunk! stream nil nil))
+  ([{:keys [process reading finished] :as stream} idle-ms signal]
+   (when-not (compare-and-set! reading false true)
+     (throw (ex-info "HTTP stream already has a reader" {})))
+   (let [deadline (when (and idle-ms (pos? idle-ms)) (+ (concurrent/monotonic-ms) idle-ms))]
+     (try
+       (loop []
+         (cond
+           (or (cancelled? stream) (and signal @signal))
+           (do (finish! stream true) (when signal :aborted))
+           (realized? finished) (throw-result! @finished)
+           :else
+           (let [n (cpp/kmet.net.native_http.ready (:out process))]
+             (cond
+               (neg? n) (do (finish! stream true) (fail! "cannot poll HTTP body" {}))
+               (zero? n) (if (and deadline (>= (concurrent/monotonic-ms) deadline))
+                           (do (finish! stream true) :timeout)
+                           (recur))
+               :else (if-let [chunk (process/read-chunk! process :out)]
+                       chunk
+                       (throw-result! (finish! stream false)))))))
+       (finally (reset! reading false))))))
 
 (defn close!
   "Abandon a stream, reaping curl and removing its temporary files. Idempotent.

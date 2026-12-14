@@ -1,0 +1,100 @@
+(ns kmet.net.sse
+  "Incremental SSE line framing for the native HTTP byte-string stream.
+   Chunks are joined before interpreting any field text as UTF-8."
+  (:require [clojure.string :as str]
+            [kmet.net.http :as http]
+            [kmet.net.sse-wire :as wire]))
+
+(def parse-sse-line wire/parse-sse-line)
+(def append-data wire/append-data)
+
+(cpp/raw "#include <string>
+namespace kmet::net::native_sse {
+  inline long long eol(std::string const &text, long long start) {
+    auto const pos{text.find_first_of(\"\\r\\n\", static_cast<size_t>(start))};
+    return pos == std::string::npos ? -1 : static_cast<long long>(pos);
+  }
+  inline bool lf_at(std::string const &text, long long at) {
+    return text[at] == '\\n';
+  }
+  inline bool cr_at(std::string const &text, long long at) {
+    return text[at] == '\\r';
+  }
+}")
+
+(defn- emit-line! [fragments handle-line]
+  (let [line (apply str fragments)]
+    (handle-line line)))
+
+(defn- consume-chunk!
+  "Return [fragments skip-lf?] for the next chunk. Scan each byte at most
+   once, including CRLF pairs that straddle a chunk boundary."
+  [chunk fragments skip-lf? signal handle-line]
+  (let [n (count chunk)]
+    (loop [start (if (and skip-lf? (pos? n) (cpp/kmet.net.native_sse.lf_at chunk 0)) 1 0)
+           pending fragments]
+      (if (and signal @signal)
+        [pending false]
+        (let [pos (cpp/kmet.net.native_sse.eol chunk start)]
+          (if (neg? pos)
+            [(if (< start n) (conj pending (subs chunk start)) pending) false]
+            (let [after (inc pos)
+                  cr? (cpp/kmet.net.native_sse.cr_at chunk pos)]
+              (emit-line! (conj pending (subs chunk start pos)) handle-line)
+              (if (= after n)
+                [[] cr?]
+                (recur (if (and cr? (cpp/kmet.net.native_sse.lf_at chunk after))
+                         (inc after) after)
+                       [])))))))))
+
+(defn- stream-loop*
+  "READ-CHUNK answers a byte string, nil, :timeout, :aborted, or throws."
+  [read-chunk signal abort-fn handle-line error-fn]
+  (loop [fragments [] skip-lf? false]
+    (if (and signal @signal)
+      :aborted
+      (let [[status value] (try [:ok (read-chunk)]
+                                (catch cpp/jank.runtime.object_ref e [:error e]))]
+        (cond
+          (or (= :aborted value) (and signal @signal)) :aborted
+          (= :error status) (do (when abort-fn (abort-fn)) (error-fn value) :error)
+          (= :timeout value) (do (when abort-fn (abort-fn)) (error-fn) :timeout)
+          (nil? value) (do (when (seq fragments) (emit-line! fragments handle-line)) :eof)
+          (empty? value) (recur fragments skip-lf?)
+          :else (let [[pending skip?] (consume-chunk! value fragments skip-lf? signal handle-line)]
+                  (recur pending skip?)))))))
+
+(defn stream-loop
+  "Read native SSE lines until :eof, :timeout, :aborted, or :error. Report
+   idle timeouts and read failures through error-fn and always close the
+   body. :read-chunk! / :close! functions on a body map can supply a local
+   chunk source instead of an HTTP response."
+  [body idle-timeout-ms signal abort-fn handle-line error-fn]
+  (let [response {:http/native body}
+        read-chunk (or (:read-chunk! body) #(http/read-chunk! body idle-timeout-ms signal))
+        close (or (:close! body) #(http/close! response))]
+    (try
+      (stream-loop* read-chunk signal abort-fn handle-line error-fn)
+      (finally (close)))))
+
+(defn process-data-stream
+  "Dispatch events parsed from data: lines. Emit end-event on a clean EOF
+   without a terminal event, unless cancelled."
+  [response handler signal parse-fn terminal? end-event idle-timeout-ms abort-fn]
+  (try
+    (let [terminal (atom false)
+          end (stream-loop (:body response) idle-timeout-ms signal abort-fn
+                           (fn [line]
+                             (when-let [data (second (parse-sse-line line))]
+                               (doseq [event (parse-fn data)]
+                                 (when (terminal? event) (reset! terminal true))
+                                 (handler event))))
+                           (fn
+                             ([] (handler {:type :error
+                                           :message (str "Stream idle timeout after " (or idle-timeout-ms 0)
+                                                         " ms (no data received)")}))
+                             ([e] (handler {:type :error :message (str "Stream error: " (ex-message e))}))))]
+      (when (and (= :eof end) (not @terminal) (not (and signal @signal)))
+        (handler (end-event))))
+    (catch cpp/jank.runtime.object_ref e
+      (handler {:type :error :message (str "Stream error: " (ex-message e))}))))

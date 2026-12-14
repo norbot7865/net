@@ -1,0 +1,74 @@
+(require '[clojure.string :as str]
+         '[clojure.test :as test :refer [deftest is]]
+         '[kmet.host.fs :as fs]
+         '[kmet.host.process :as process]
+         '[kmet.net.http :as http]
+         '[kmet.net.sse :as sse])
+
+(defn chunk-source [chunks closed?]
+  (let [remaining (atom (seq chunks))]
+    {:read-chunk! (fn [] (let [item (first @remaining)]
+                          (swap! remaining next)
+                          item))
+     :close! #(reset! closed? true)}))
+
+(deftest split-utf8-and-mixed-line-endings
+  (let [wire (str ": comment\r\nevent: message\r\ndata: 🌱\r\ndata: β\r\n\r\ndata: tail")
+        ;; jank's string offsets count bytes, so this also splits code points.
+        chunks (mapv #(subs wire % (inc %)) (range (count wire)))
+        closed? (atom false)
+        seen (atom [])
+        append-line #(swap! seen conj %)]
+    (is (= :eof (sse/stream-loop (chunk-source chunks closed?) nil nil nil append-line identity)))
+    (is @closed?)
+    (is (= [": comment" "event: message" "data: 🌱" "data: β" "" "data: tail"] @seen))
+    (is (= ["message" nil] (sse/parse-sse-line (nth @seen 1))))
+    (is (= "🌱\nβ" (reduce sse/append-data "" (map #(second (sse/parse-sse-line %)) (subvec @seen 2 4)))))))
+
+(deftest data-stream-end-reasons
+  (doseq [[chunks expected] [[ ["data: part\r" "\ndata: done\n\n"] ["part" "done"]]
+                             [ ["data: part\n"] ["part" :premature-eof]]]]
+    (let [closed? (atom false)
+          seen (atom [])]
+      (sse/process-data-stream {:body (chunk-source chunks closed?)} #(swap! seen conj %)
+                               nil vector #(= "done" %) (constantly :premature-eof) nil nil)
+      (is (= expected @seen))
+      (is @closed?))))
+
+(deftest idle-and-error-callbacks
+  (let [closed? (atom false)
+        aborts (atom 0)
+        errors (atom [])
+        abort #(swap! aborts inc)
+        error (fn ([] (swap! errors conj :idle)) ([e] (swap! errors conj (ex-message e))))]
+    (is (= :timeout (sse/stream-loop (chunk-source [:timeout] closed?) 50 nil abort identity error)))
+    (is @closed?)
+    (reset! closed? false)
+    (is (= :error (sse/stream-loop {:read-chunk! #(throw (ex-info "broken" {}))
+                                   :close! #(reset! closed? true)}
+                                  nil nil abort identity error)))
+    (is @closed?)
+    (is (= 2 @aborts))
+    (is (= [:idle "broken"] @errors))))
+
+(deftest native-body-idle-deadline
+  (let [p (process/start ["python3" "test/fixtures/native_http.py"] {:in :pipe :err :inherit})]
+    (try
+      (let [port (str/trim (process/read-chunk! p :out))
+            r (http/get (str "http://127.0.0.1:" port "/stream")
+                        {:proxy :none :headers-timeout 2000 :as :stream :timeout nil})
+            errors (atom [])]
+        (try
+          (is (= :timeout (sse/stream-loop (:body r) 100 nil #(http/abort! r)
+                                          identity (fn [] (swap! errors conj :idle)))))
+          (is (= [:idle] @errors))
+          (is (not (process/alive? (get-in r [:body :process]))))
+          (is (not (fs/exists? (get-in r [:body :dir]))))
+          (finally (http/close! r))))
+      (finally
+        (process/destroy-tree! p)
+        (process/close-streams! p)))))
+
+(let [result (test/run-tests)]
+  (when-not (and (= 4 (:test result)) (test/successful? result))
+    (throw (ex-info "Native SSE contract failed" result))))

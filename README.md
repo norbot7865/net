@@ -71,6 +71,16 @@ The local HTTP/TLS fixture needs Python 3 and OpenSSL:
 
     jank --module-path src:test:../host/src run test/native_http.jank
 
+## ClojureNative SSE
+
+`kmet.net.sse/stream-loop` frames native HTTP chunks into lines and closes
+its body on EOF, cancellation, timeouts, and errors. It handles CR, LF and
+CRLF, even when split across chunks. Field parsing and multiline data
+joining are shared with the JVM/Babashka backend. The Java reader helper
+APIs remain JVM-only.
+
+    jank --module-path src:test:../host/src run test/native_sse.jank
+
 ## License
 
 Copyright © 2026 — present Marko Kocic <marko@euptera.com>
