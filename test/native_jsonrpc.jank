@@ -1,0 +1,307 @@
+(require '[clojure.string :as str]
+         '[clojure.test :as test :refer [deftest is testing]]
+         '[kmet.host.concurrent :as concurrent]
+         '[kmet.host.process :as process]
+         '[kmet.net.json :as json]
+         '[kmet.net.jsonrpc :as rpc])
+
+(cpp/raw "#include <chrono>\n#include <thread>\nnamespace native_jsonrpc_test { inline void sleep_ms(long long ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); } }")
+
+(defn sleep-ms [ms] (cpp/native_jsonrpc_test.sleep_ms ms) nil)
+
+(defn wait-until
+  "Poll PRED up to ~5s."
+  [pred]
+  (loop [n 0]
+    (cond (pred) true
+          (> n 500) false
+          :else (do (sleep-ms 10) (recur (inc n))))))
+
+(def server-path "test/fixtures/jsonrpc_server.py")
+
+(defn threw
+  "[type message] of what F threw, nil when it returned."
+  [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e [(:type (ex-data e)) (ex-message e)])))
+
+(defn in-worker
+  "Run F on a worker; a promise of [:ok v] or [:error [type message]]."
+  [f]
+  (let [out (promise)]
+    (concurrent/spawn
+     (fn []
+       (deliver out (try [:ok (f)]
+                         (catch cpp/jank.runtime.object_ref e
+                           [:error [(:type (ex-data e)) (ex-message e)]])))))
+    out))
+
+(defn await!
+  "P's value, or :test-wait-timeout after 15s (a hung worker fails the
+   assertion instead of hanging the suite)."
+  [p]
+  (let [{:keys [status value]} (concurrent/deref-signal p nil 15000)]
+    (if (= :done status) value :test-wait-timeout)))
+
+(defn error-type
+  "The ex-data :type of an in-worker [:error [type message]] outcome."
+  [outcome]
+  (when (and (vector? outcome) (= :error (first outcome)))
+    (first (second outcome))))
+
+(defn spawn-server
+  ([framing] (spawn-server framing {}))
+  ([framing opts]
+   (rpc/connect-stdio (merge {:command ["python3" server-path (name framing)]
+                              :framing (if (= :line framing)
+                                         :line-delimited
+                                         :content-length)}
+                             opts))))
+
+;; ─── Pure framing ──────────────────────────────────────────────────────────
+
+(deftest content-length-counts-bytes
+  (is (= "Content-Length: 4\r\n\r\n{é}" (rpc/encode-content-length "{é}")))
+  (is (= "{}\n" (rpc/encode-line-msg "{}"))))
+
+(deftest take-content-length-frame-cases
+  (let [frame (rpc/encode-content-length "{\"a\":\"é\"}")]
+    (testing "whole frame, with the next one's head left over"
+      (is (= {:payload "{\"a\":\"é\"}" :rest "Content"}
+             (rpc/take-content-length-frame (str frame "Content")))))
+    (testing "incomplete header, incomplete body"
+      (is (nil? (rpc/take-content-length-frame "Content-Length: 4\r\n")))
+      (is (= {:need (count frame)}
+             (rpc/take-content-length-frame (subs frame 0 (- (count frame) 2))))))
+    (testing "case-insensitive, extra headers, bare LF"
+      (is (= "{}" (:payload (rpc/take-content-length-frame
+                             "X-Other: 1\ncontent-LENGTH: 2\n\n{}")))))
+    (testing "missing or absurd length"
+      (is (= :kmet.net.jsonrpc/protocol-error
+             (first (threw #(rpc/take-content-length-frame "X: 1\r\n\r\n{}")))))
+      (is (= :kmet.net.jsonrpc/protocol-error
+             (first (threw #(rpc/take-content-length-frame
+                             "Content-Length: 99999999999\r\n\r\n"))))))))
+
+(deftest take-line-frame-cases
+  (is (= {:payload "a" :rest "b\n"} (rpc/take-line-frame "a\nb\n")))
+  (is (= "a" (:payload (rpc/take-line-frame "a\r\nb"))))
+  (is (nil? (rpc/take-line-frame "partial"))))
+
+;; ─── Injected IO ───────────────────────────────────────────────────────────
+
+(defn fake-io
+  "A connection over a queue the test feeds; SENT collects client writes."
+  [framing & {:as opts}]
+  (let [incoming (concurrent/queue)
+        sent (atom [])
+        conn (rpc/connect-io
+              (merge {:framing framing
+                      :read-chunk! (fn [] (let [v (concurrent/take! incoming)]
+                                            (when-not (= v concurrent/closed) v)))
+                      :write! (fn [frame] (swap! sent conj frame))
+                      :kill-fn (fn [] (concurrent/close! incoming))}
+                     opts))]
+    {:conn conn :incoming incoming :sent sent}))
+
+(defn sent-messages [sent framing]
+  (mapv (fn [frame]
+          (json/parse-string
+           (if (= :line-delimited framing)
+             (str/trim frame)
+             (subs frame (+ 4 (str/index-of frame "\r\n\r\n"))))
+           true))
+        @sent))
+
+(deftest byte-at-a-time-multibyte-response
+  (let [{:keys [conn incoming sent]} (fake-io :content-length)
+        reply (rpc/encode-content-length
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"héllo €\"}")
+        res (in-worker #(rpc/request! conn "echo" {} {:timeout-ms 5000}))]
+    (is (wait-until #(seq @sent)))
+    (doseq [i (range (count reply))]
+      (concurrent/put! incoming (subs reply i (inc i))))
+    (is (= [:ok "héllo €"] (await! res)))
+    (rpc/close! conn)))
+
+(deftest out-of-order-responses-correlate-by-id
+  (let [{:keys [conn incoming sent]} (fake-io :line-delimited)
+        a (in-worker #(rpc/request! conn "a" {} {:timeout-ms 5000}))
+        b (in-worker #(rpc/request! conn "b" {} {:timeout-ms 5000}))]
+    (is (wait-until #(= 2 (count @sent))))
+    (let [ids (into {} (map (juxt :method :id) (sent-messages sent :line-delimited)))]
+      (concurrent/put! incoming (str "{\"id\":" (ids "b") ",\"result\":\"B\"}\n"
+                                     "{\"id\":" (ids "a") ",\"result\":\"A\"}\n")))
+    (is (= [[:ok "A"] [:ok "B"]] [(await! a) (await! b)]))
+    (rpc/close! conn)))
+
+(deftest stale-response-and-banner-lines-are-dropped
+  (let [{:keys [conn incoming sent]} (fake-io :line-delimited)
+        res (in-worker #(rpc/request! conn "echo" {} {:timeout-ms 5000}))]
+    (is (wait-until #(seq @sent)))
+    (concurrent/put! incoming "{\"id\":999,\"result\":\"stale\"}\n\n{\"id\":1,\"result\":\"fresh\"}\n")
+    (is (= [:ok "fresh"] (await! res)))
+    (rpc/close! conn)))
+
+(deftest notifications-and-server-requests
+  (let [notes (atom [])
+        {:keys [conn incoming sent]}
+        (fake-io :line-delimited
+                 :on-notification (fn [m] (swap! notes conj (:method m)))
+                 :on-request (fn [method _]
+                               (case method
+                                 "known" {:ok true}
+                                 "boom" (throw (ex-info "kaboom" {}))
+                                 nil)))]
+    (concurrent/put! incoming "{\"method\":\"note\"}\n")
+    (concurrent/put! incoming "{\"id\":7,\"method\":\"known\"}\n")
+    (concurrent/put! incoming "{\"id\":8,\"method\":\"nope\"}\n")
+    (concurrent/put! incoming "{\"id\":9,\"method\":\"boom\"}\n")
+    (is (wait-until #(= 3 (count @sent))))
+    (is (= ["note"] @notes))
+    (let [by-id (into {} (map (juxt :id identity) (sent-messages sent :line-delimited)))]
+      (is (= {:ok true} (:result (by-id 7))))
+      (is (= -32601 (-> (by-id 8) :error :code)))
+      (is (= -32603 (-> (by-id 9) :error :code)))
+      (is (str/includes? (-> (by-id 9) :error :message) "kaboom")))
+    (rpc/close! conn)))
+
+(deftest timeout-death-and-closed-are-distinct
+  (testing "timeout"
+    (let [{:keys [conn]} (fake-io :line-delimited)]
+      (is (= [:kmet.net.jsonrpc/timeout]
+             [(first (threw #(rpc/request! conn "x" {} {:timeout-ms 50})))]))
+      (rpc/close! conn)))
+  (testing "EOF fails the pending request as transport-dead"
+    (let [{:keys [conn incoming sent]} (fake-io :line-delimited)
+          res (in-worker #(rpc/request! conn "x" {} {:timeout-ms 5000}))]
+      (is (wait-until #(seq @sent)))
+      (concurrent/close! incoming)
+      (is (= :kmet.net.jsonrpc/transport-dead (error-type (await! res))))
+      (rpc/close! conn)))
+  (testing "request after close throws at once"
+    (let [{:keys [conn]} (fake-io :line-delimited)]
+      (rpc/close! conn)
+      (is (= :kmet.net.jsonrpc/transport-dead
+             (first (threw #(rpc/request! conn "x" {}))))))))
+
+(deftest cancel-signal
+  (let [{:keys [conn sent]} (fake-io :line-delimited)
+        signal (atom false)
+        res (in-worker #(rpc/request! conn "x" {} {:timeout-ms 5000 :signal signal}))]
+    (is (wait-until #(seq @sent)))
+    (reset! signal true)
+    (is (= :kmet.net.jsonrpc/cancelled (error-type (await! res))))
+    (rpc/close! conn))
+  (let [{:keys [conn sent]} (fake-io :line-delimited)]
+    (is (= :kmet.net.jsonrpc/cancelled
+           (first (threw #(rpc/request! conn "x" {} {:signal (atom true)})))))
+    (is (empty? @sent) "nothing was written")
+    (rpc/close! conn)))
+
+(deftest concurrent-writers-do-not-interleave
+  (let [{:keys [conn sent]} (fake-io :line-delimited)
+        done (mapv (fn [i] (in-worker #(rpc/notify! conn "n" {:i i}))) (range 20))]
+    (doseq [d done] (await! d))
+    (is (= 20 (count @sent)))
+    (is (= (set (range 20))
+           (set (map #(-> % :params :i) (sent-messages sent :line-delimited)))))
+    (rpc/close! conn)))
+
+;; ─── Real child processes ──────────────────────────────────────────────────
+
+(deftest stdio-round-trip-both-framings
+  (doseq [framing [:line :length]]
+    (let [conn (spawn-server framing)]
+      (is (rpc/alive? conn))
+      (is (pos? (rpc/pid conn)))
+      (is (= {:s "héllo €" :n [1 2]}
+             (rpc/request! conn "echo" {:s "héllo €" :n [1 2]} {:timeout-ms 10000}))
+          (str framing " round trip with multi-byte text"))
+      (let [err (threw #(rpc/request! conn "bogus" {} {:timeout-ms 10000}))]
+        (is (= :kmet.net.jsonrpc/request-error (first err)) (str framing " error response")))
+      (rpc/close! conn)
+      (is (not (rpc/alive? conn))))))
+
+(deftest stdio-timeout-then-late-response-dropped
+  (let [conn (spawn-server :line)
+        err (threw #(rpc/request! conn "slow" {:ms 400} {:timeout-ms 100}))]
+    (is (= :kmet.net.jsonrpc/timeout (first err)))
+    (sleep-ms 500)
+    (is (= {:ok 1} (rpc/request! conn "echo" {:ok 1} {:timeout-ms 10000}))
+        "the connection survives and the late answer was dropped")
+    (rpc/close! conn)))
+
+(deftest stdio-server-notification-and-request
+  (let [notes (atom [])
+        conn (spawn-server :line {:on-notification (fn [m] (swap! notes conj m))
+                                  :on-request (fn [method _] (when (= "ping" method) {:pong 1}))})]
+    (is (= "sent" (rpc/request! conn "notify" {} {:timeout-ms 10000})))
+    (is (wait-until #(seq @notes)))
+    (is (= "note" (:method (first @notes))))
+    (is (= {:jsonrpc "2.0" :id 9000 :result {:pong 1}}
+           (rpc/request! conn "ask" {} {:timeout-ms 10000}))
+        "the server request got our handler's reply")
+    (rpc/close! conn)))
+
+(deftest stdio-stderr-tail
+  (let [conn (spawn-server :line)]
+    (is (= "ok" (rpc/request! conn "stderr" {} {:timeout-ms 10000})))
+    (is (wait-until #(seq (rpc/stderr-tail conn))))
+    (is (= ["diagnostic é line"] (rpc/stderr-tail conn)))
+    (rpc/close! conn)))
+
+(deftest stdio-process-death-is-transport-dead
+  (let [conn (spawn-server :line)
+        err (threw #(rpc/request! conn "die" {} {:timeout-ms 10000}))]
+    (is (= :kmet.net.jsonrpc/transport-dead (first err)))
+    (is (wait-until #(not (rpc/alive? conn))))
+    (is (= :kmet.net.jsonrpc/transport-dead
+           (first (threw #(rpc/request! conn "echo" {} {:timeout-ms 1000})))))
+    (rpc/close! conn)
+    (let [late (threw #(rpc/notify! conn "n" {}))]
+      (is (nil? late) "notify! on a closed conn is a no-op"))))
+
+(deftest stdio-write-after-death-does-not-kill-the-host
+  ;; the SIGPIPE regression, end to end: write to a dead child, survive
+  (let [conn (spawn-server :line)]
+    (threw #(rpc/request! conn "die" {} {:timeout-ms 10000}))
+    (is (wait-until #(not (rpc/alive? conn))))
+    (rpc/close! conn)
+    (is true "still running")))
+
+(deftest stdio-graceful-close-and-kill
+  (testing "graceful: shutdown request then exit notification"
+    (let [conn (spawn-server :length)
+          h (:proc conn)]
+      (rpc/close! conn {:graceful {:request "shutdown" :notification "exit"}})
+      (is (not (process/alive? h)))))
+  (testing "default close kills a child that ignores EOF"
+    (let [conn (rpc/connect-stdio {:command ["sh" "-c" "trap '' TERM; sleep 30"]
+                                   :framing :line-delimited})
+          h (:proc conn)
+          started (concurrent/monotonic-ms)]
+      (rpc/close! conn)
+      (is (not (process/alive? h)))
+      (is (< (- (concurrent/monotonic-ms) started) 5000))))
+  (testing "close! is idempotent"
+    (let [conn (spawn-server :line)]
+      (rpc/close! conn)
+      (rpc/close! conn)
+      (is (not (rpc/alive? conn))))))
+
+(deftest stdio-no-deadline-released-by-close
+  (let [conn (spawn-server :line)
+        res (in-worker #(rpc/request! conn "slow" {:ms 20000} {:timeout-ms rpc/no-deadline}))]
+    (sleep-ms 150)
+    (rpc/close! conn)
+    (is (= :kmet.net.jsonrpc/transport-dead (error-type (await! res))))))
+
+(deftest stdio-startup-failure-throws
+  (let [err (threw #(rpc/connect-stdio {:command ["/nonexistent/mcp-server"]}))]
+    (is (some? err))
+    (is (str/includes? (second err) "cannot start"))))
+
+(let [{:keys [fail error]} (test/run-tests)]
+  (when (pos? (+ fail error))
+    (throw (ex-info "native jsonrpc tests failed" {:fail fail :error error}))))

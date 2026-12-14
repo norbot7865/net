@@ -1,0 +1,479 @@
+(ns kmet.net.jsonrpc
+  "Native (ClojureNative) JSON-RPC 2.0 over a child's stdio — the jank host's
+   counterpart of jsonrpc.clj, with the same connection semantics:
+
+     response     (:id matching a pending request) -> delivers its promise;
+                  stale/unknown ids are dropped
+     request      (:method + :id) -> answered from :on-request; its return
+                  value is :result, nil becomes -32601, a throw -32603
+     notification (:method, no :id) -> :on-notification, failures logged
+   EOF or process death fails every pending request with ::transport-dead.
+
+   Framings: :content-length (LSP) and :line-delimited (MCP stdio).
+
+   Native differences, all forced by the host:
+
+   - Messages are byte strings: Content-Length is the string's byte count
+     and the framing fns work on strings, not byte arrays. The reader
+     joins chunks before it interprets any bytes as UTF-8, so multi-byte
+     characters split across pipe reads are safe.
+   - encode-content-length / encode-line-msg answer strings; the stream
+     readers (read-content-length, read-line-msg) are replaced by the pure
+     take-frame fns the reader worker feeds with chunks.
+   - connect-io replaces connect-streams (no java.io streams): it takes a
+     blocking :read-chunk! (string, nil at EOF) and a :write! fn.
+   - The reader and stderr drain are kmet.host.concurrent workers; a
+     connection that is never close!d leaves them alive, and a worker
+     alive at program exit crashes jank (kmetia-v59) — always close!.
+   - A blank line in line-delimited mode is skipped silently; the JVM
+     version logs it as a dispatch error."
+  (:require [clojure.string :as str]
+            [kmet.host.concurrent :as concurrent]
+            [kmet.host.process :as process]
+            [kmet.net.json :as json]))
+
+(def default-timeout-ms 30000)
+
+(def no-deadline
+  "TIMEOUT-MS sentinel for request!: wait with no deadline. The caller owns
+   the exit; close! releases the waiter (::transport-dead)."
+  ::no-deadline)
+
+(def ^:private graceful-close-timeout-ms 2000)
+(def ^:private drain-join-timeout-ms 2000)
+;; a corrupt Content-Length must not become a giant allocation
+(def ^:private max-frame-bytes (* 64 1024 1024))
+
+(def eof-marker ::transport-eof)
+
+;; ─── Errors ───────────────────────────────────────────────────────────────
+
+(defn- ex-info*
+  ([type msg] (ex-info msg {:type type}))
+  ([type msg data] (ex-info msg (assoc data :type type))))
+
+(defn- native-ex [what]
+  (ex-info (str "native exception: " what) {}))
+
+(defn- attempt
+  "Call F: [:ok value], or [:error e] when it throws (C++ exceptions become
+   ex-infos). The one place the reader and writers catch."
+  [f]
+  (try
+    [:ok (f)]
+    (catch cpp/jank.runtime.object_ref e [:error e])
+    (catch cpp/std.exception e [:error (native-ex (cpp/.what e))])))
+
+(defn- message-of [e]
+  (or (ex-message e) (str e)))
+
+;; ─── Framing (pure, on byte strings) ───────────────────────────────────────
+
+(defn encode-content-length
+  "The frame for PAYLOAD under LSP base framing: a Content-Length header
+   counting the body's bytes, then the body."
+  [payload]
+  (let [body (str payload)]
+    (str "Content-Length: " (count body) "\r\n\r\n" body)))
+
+(defn encode-line-msg
+  "The frame for PAYLOAD under newline-delimited framing."
+  [payload]
+  (str payload "\n"))
+
+(defn- scan-header
+  "The header block at the head of BUF: [header-lines body-start], or nil
+   while the blank line ending it has not arrived. Tolerates bare \\n."
+  [buf]
+  (loop [pos 0 headers []]
+    (when-some [nl (str/index-of buf "\n" pos)]
+      (let [line (str/trim (subs buf pos nl))]
+        (if (str/blank? line)
+          [headers (inc nl)]
+          (recur (inc nl) (conj headers line)))))))
+
+(defn- header-content-length [headers]
+  (some (fn [h]
+          (when (str/starts-with? (str/lower-case h) "content-length:")
+            (parse-long (str/trim (subs h 15)))))
+        headers))
+
+(defn take-content-length-frame
+  "Split one Content-Length frame off the head of BUF. nil while the header
+   is incomplete; {:need n} while the body is (BUF must reach n bytes
+   before retrying); {:payload s :rest s} for a whole frame. Header names
+   are case-insensitive, other headers are ignored. Throws ::protocol-error
+   for a missing or absurd Content-Length."
+  [buf]
+  (when-some [[headers start] (scan-header buf)]
+    (let [len (header-content-length headers)]
+      (when-not len
+        (throw (ex-info* ::protocol-error
+                         "jsonrpc frame without Content-Length header"
+                         {:headers headers})))
+      (when (> len max-frame-bytes)
+        (throw (ex-info* ::protocol-error
+                         "jsonrpc Content-Length exceeds frame limit"
+                         {:length len :limit max-frame-bytes})))
+      (let [end (+ start len)]
+        (if (>= (count buf) end)
+          {:payload (subs buf start end) :rest (subs buf end)}
+          {:need end})))))
+
+(defn take-line-frame
+  "Split one newline-terminated message off the head of BUF (a trailing
+   \\r is dropped), or nil while the line is incomplete."
+  [buf]
+  (when-some [nl (str/index-of buf "\n")]
+    (let [line (subs buf 0 nl)]
+      {:payload (if (str/ends-with? line "\r")
+                  (subs line 0 (dec (count line)))
+                  line)
+       :rest (subs buf (inc nl))})))
+
+;; ─── Connection internals ──────────────────────────────────────────────────
+
+(defn- bump-last-used! [conn]
+  (reset! (:last-used conn) (concurrent/monotonic-ms)))
+
+(defn- with-write-lock
+  "Run F once every earlier writer is done: a FIFO chain of promises (jank
+   has no `locking`)."
+  [conn f]
+  (let [mine (promise)
+        prev (first (swap-vals! (:write-tail conn) (fn [_] mine)))]
+    (deref prev)
+    (let [[status v] (attempt f)]
+      (deliver mine true)
+      (if (= :error status) (throw v) v))))
+
+(defn- write-frame!
+  "Serialize MSG under CONN's framing and write it, serialized with every
+   other writer."
+  [conn msg]
+  (let [json (json/generate-string msg)
+        frame (if (= :line-delimited (:framing conn))
+                (encode-line-msg json)
+                (encode-content-length json))]
+    (with-write-lock conn #((:write! conn) frame))))
+
+(defn- tail-log! [conn line]
+  (swap! (:stderr-tail conn)
+         (fn [lines] (vec (take-last (:tail-lines conn) (conj lines line))))))
+
+(defn- fail-pending!
+  "Deliver the EOF marker to every pending request and empty the map."
+  [conn]
+  (let [[old _] (swap-vals! (:pending conn) (fn [_] {}))]
+    (doseq [p (vals old)] (deliver p eof-marker))))
+
+(defn- mark-dead!
+  "Mark the connection closed and fail everything in flight. Idempotent."
+  [conn]
+  (when (compare-and-set! (:closed conn) false true)
+    (fail-pending! conn)))
+
+(defn- reply-to-server-request! [conn id result-fn]
+  (let [[status v] (attempt result-fn)
+        [code result] (cond
+                        (= :error status) [-32603 (str "Internal error: " (message-of v))]
+                        (nil? v) [-32601 "Method not found"]
+                        :else [nil v])]
+    (attempt #(write-frame! conn
+                            (if code
+                              {:jsonrpc "2.0" :id id
+                               :error {:code code :message result}}
+                              {:jsonrpc "2.0" :id id :result result})))
+    nil))
+
+(defn- dispatch-message! [conn msg]
+  (when (map? msg)
+    (cond
+      (contains? msg :method)
+      (if (contains? msg :id)
+        (reply-to-server-request! conn (:id msg)
+                                  #((:on-request conn) (:method msg) (:params msg)))
+        (let [[status e] (attempt #((:on-notification conn) msg))]
+          (when (= :error status)
+            (tail-log! conn (str "notification handler error: " (message-of e))))))
+
+      :else
+      (let [[old _] (swap-vals! (:pending conn) dissoc (:id msg))]
+        (when-some [p (get old (:id msg))]
+          (deliver p msg))))))
+
+(defn- dispatch-payload! [conn payload]
+  (when-not (str/blank? payload)
+    (let [[status v] (attempt #(dispatch-message! conn (json/parse-string payload true)))]
+      (when (= :error status)
+        (tail-log! conn (str "dispatch error: " (message-of v)))))))
+
+(defn- drain-frames!
+  "Dispatch every whole frame at the head of BUF. [leftover need]: the bytes
+   not yet consumed, and how many of them must be on hand before another
+   parse can succeed."
+  [conn take-frame buf]
+  (loop [buf buf]
+    (let [r (take-frame buf)]
+      (cond
+        (nil? r) [buf 0]
+        (contains? r :need) [buf (:need r)]
+        :else (do (dispatch-payload! conn (:payload r))
+                  (recur (:rest r)))))))
+
+(defn- reader-loop!
+  "The reader worker: chunks in, frames out. Chunks are joined only once a
+   whole frame can be there (NEED), so a big body costs one concatenation."
+  [conn]
+  (let [read-chunk! (:read-chunk! conn)
+        take-frame (if (= :line-delimited (:framing conn))
+                     take-line-frame
+                     take-content-length-frame)]
+    (loop [parts [] size 0 need 0]
+      (let [[status chunk] (attempt read-chunk!)]
+        (cond
+          (= :error status)
+          (do (tail-log! conn (str "reader error: " (message-of chunk)))
+              (mark-dead! conn))
+
+          (nil? chunk) (mark-dead! conn)
+
+          :else
+          (let [parts (conj parts chunk)
+                size (+ size (count chunk))]
+            (if (< size need)
+              (recur parts size need)
+              (let [[st v] (attempt #(drain-frames! conn take-frame (apply str parts)))]
+                (if (= :error st)
+                  (do (tail-log! conn (str "reader error: " (message-of v)))
+                      (mark-dead! conn))
+                  (let [[buf need] v]
+                    (recur [buf] (count buf) need)))))))))))
+
+(defn- promise-delivered []
+  (doto (promise) (deliver true)))
+
+(defn- strip-cr [line]
+  (if (str/ends-with? line "\r") (subs line 0 (dec (count line))) line))
+
+(defn- log-lines!
+  "Log every complete line of TEXT; answer the unterminated remainder."
+  [conn text]
+  (loop [pos 0]
+    (if-some [nl (str/index-of text "\n" pos)]
+      (do (tail-log! conn (strip-cr (subs text pos nl)))
+          (recur (inc nl)))
+      (subs text pos))))
+
+(defn- start-err-drain!
+  "Keep the last lines of the child's stderr in CONN's tail; deliver
+   :stderr-done at EOF. A conn without stderr is done at once."
+  [conn read-err!]
+  (if read-err!
+    (concurrent/spawn
+     (fn []
+       (loop [partial ""]
+         (let [[status chunk] (attempt read-err!)]
+           (if (or (= :error status) (nil? chunk))
+             (do (when (seq partial) (tail-log! conn partial))
+                 (deliver (:stderr-done conn) true))
+             (recur (log-lines! conn (str partial chunk))))))))
+    (do (deliver (:stderr-done conn) true)
+        (promise-delivered))))
+
+(defn connect-io
+  "A connection over an injected byte-string pair. OPTS: :read-chunk!
+   (blocking; a string, nil at EOF), :write! (frame string), :framing
+   (:content-length default, :line-delimited), :on-notification,
+   :on-request, :read-err! (optional, drained into the tail), :close-io!
+   (called with a map {:drained? bool} at close!), :kill-fn, :tail-lines,
+   :proc and :pid (informational, for connect-stdio)."
+  [{:keys [read-chunk! write! framing on-notification on-request read-err!
+           close-io! kill-fn tail-lines proc pid]
+    :or {framing :content-length
+         on-notification (constantly nil)
+         on-request (constantly nil)}}]
+  (let [conn {:framing framing
+              :read-chunk! read-chunk!
+              :write! write!
+              :close-io! close-io!
+              :proc proc
+              :pid pid
+              :kill-fn kill-fn
+              :on-notification on-notification
+              :on-request on-request
+              :pending (atom {})
+              :id-counter (atom 0)
+              :closed (atom false)
+              :write-tail (atom (promise-delivered))
+              :last-used (atom (concurrent/monotonic-ms))
+              :stderr-tail (atom [])
+              :stderr-done (promise)
+              :tail-lines (or tail-lines 20)}
+        reader-done (concurrent/spawn #(reader-loop! conn))
+        err-done (start-err-drain! conn read-err!)]
+    (assoc conn :reader-done reader-done :err-done err-done)))
+
+(defn connect-stdio
+  "Spawn COMMAND (+ARGS) and connect JSON-RPC over its stdio. OPTS:
+   :command (string or argv vector), :args, :env (added over the
+   environment), :cwd, plus :framing, :on-notification, :on-request,
+   :kill-fn, :tail-lines. Returns the conn."
+  [{:keys [command args env cwd] :as opts}]
+  (let [argv (into (if (vector? command) command [command]) args)
+        h (process/start argv {:in :pipe :out :pipe :err :pipe
+                               :dir cwd :extra-env env})]
+    (connect-io
+     (assoc (dissoc opts :command :args :env :cwd)
+            :proc h
+            :pid (process/pid h)
+            :read-chunk! #(process/read-chunk! h :out)
+            :read-err! #(process/read-chunk! h :err)
+            :write! #(process/write! h %)
+            :kill-fn (or (:kill-fn opts) #(process/destroy-tree! h))
+            :close-io! (fn [{:keys [drained?]}]
+                         (if drained?
+                           (process/close-streams! h)
+                           ;; a reader still blocked on its fd: closing the
+                           ;; fd under it could hand it to someone else
+                           (process/close-in! h)))))))
+
+;; ─── Public protocol ───────────────────────────────────────────────────────
+
+(defn alive?
+  "True while the connection has neither been closed nor seen process death.
+   Injected-IO conns (no :proc) are alive until closed."
+  [conn]
+  (and (not @(:closed conn))
+       (or (nil? (:proc conn))
+           (boolean (process/alive? (:proc conn))))))
+
+(defn pid
+  "The child process id, or nil for injected-IO connections."
+  [conn]
+  (:pid conn))
+
+(defn last-used
+  "Monotonic-ms of the last request!/notify!."
+  [conn]
+  @(:last-used conn))
+
+(defn stderr-tail
+  "The last captured stderr/log lines (oldest first)."
+  [conn]
+  @(:stderr-tail conn))
+
+(defn await-stderr
+  "Wait up to TIMEOUT-MS for the stderr drain to reach EOF, then answer the
+   tail."
+  [conn timeout-ms]
+  (concurrent/deref-signal (:stderr-done conn) nil timeout-ms)
+  @(:stderr-tail conn))
+
+(defn- await-response
+  "The delivered response, ::cancelled when SIGNAL fires, or ::timeout."
+  [p signal timeout-ms]
+  (let [timeout (when-not (= no-deadline timeout-ms)
+                  (or timeout-ms default-timeout-ms))
+        {:keys [status value]} (concurrent/deref-signal p signal timeout)]
+    (case status
+      :done value
+      :cancelled ::cancelled
+      :timeout ::timeout)))
+
+(defn request!
+  "Send METHOD/PARAMS and block for the matching response (up to TIMEOUT-MS,
+   default 30000). Answers its :result; throws ex-info on a JSON-RPC error
+   (::request-error), timeout (::timeout), transport death
+   (::transport-dead) or cancellation (::cancelled), each carrying the
+   request :id and :method. Late responses after a timeout are dropped.
+
+   OPTS: :timeout-ms (or no-deadline), :id (caller-allocated), :signal (a
+   non-blocking derefable polled while waiting)."
+  ([conn method params] (request! conn method params {}))
+  ([conn method params {:keys [timeout-ms id signal]}]
+   (bump-last-used! conn)
+   (when @(:closed conn)
+     (throw (ex-info* ::transport-dead "jsonrpc connection is closed")))
+   (when (and signal @signal)
+     (throw (ex-info* ::cancelled "jsonrpc request cancelled" {:method method})))
+   (let [id (or id (swap! (:id-counter conn) inc))
+         p (promise)]
+     (swap! (:pending conn) assoc id p)
+     (let [[status e] (attempt #(write-frame! conn {:jsonrpc "2.0" :id id
+                                                    :method method :params params}))]
+       (when (= :error status)
+         (swap! (:pending conn) dissoc id)
+         (mark-dead! conn)
+         (throw (ex-info* ::transport-dead
+                          (str "jsonrpc write failed: " (message-of e))
+                          {:id id :method method}))))
+     (let [res (await-response p signal timeout-ms)]
+       (cond
+         (= res ::cancelled)
+         (do (swap! (:pending conn) dissoc id)
+             (throw (ex-info* ::cancelled "jsonrpc request cancelled"
+                              {:id id :method method})))
+
+         (= res ::timeout)
+         (do (swap! (:pending conn) dissoc id)
+             (throw (ex-info* ::timeout
+                              (str "jsonrpc request timed out after "
+                                   (or timeout-ms default-timeout-ms) "ms: " method)
+                              {:id id :method method})))
+
+         (= res eof-marker)
+         (throw (ex-info* ::transport-dead
+                          (str "jsonrpc connection closed before response: " method)
+                          {:id id :method method}))
+
+         (:error res)
+         (throw (ex-info (str "jsonrpc error " (-> res :error :code) ": "
+                              (-> res :error :message))
+                         {:type ::request-error :id id :method method
+                          :error (:error res)}))
+
+         :else (:result res))))))
+
+(defn notify!
+  "Send a notification (no id, no reply). A failed write marks the
+   connection dead and throws ::transport-dead."
+  [conn method params]
+  (bump-last-used! conn)
+  (when-not @(:closed conn)
+    (let [[status e] (attempt #(write-frame! conn {:jsonrpc "2.0" :method method
+                                                   :params params}))]
+      (when (= :error status)
+        (mark-dead! conn)
+        (throw (ex-info* ::transport-dead
+                         (str "jsonrpc write failed: " (message-of e)))))))
+  nil)
+
+(defn close!
+  "Close CONN. With GRACEFUL ({:request \"shutdown\" :notification \"exit\"})
+   a bounded shutdown request and the exit notification go first; the
+   process tree is killed regardless. Cleanup (fail pending, kill, join the
+   drains, close the fds) always runs, even when the transport already died
+   on its own. Idempotent; safe mid-flight."
+  [conn & [{:keys [graceful]}]]
+  (let [dance? (compare-and-set! (:closed conn) false true)]
+    (when (and graceful dance?)
+      (attempt
+       (fn []
+         (let [id (swap! (:id-counter conn) inc)
+               p (promise)]
+           (swap! (:pending conn) assoc id p)
+           (write-frame! conn {:jsonrpc "2.0" :id id
+                               :method (:request graceful) :params {}})
+           (concurrent/deref-signal p nil graceful-close-timeout-ms))))
+      (attempt #(write-frame! conn {:jsonrpc "2.0"
+                                    :method (:notification graceful)})))
+    (fail-pending! conn)
+    (when-some [kill (:kill-fn conn)] (attempt kill))
+    ;; the kill closes the child's pipes; wait for both drains to see EOF
+    ;; before closing fds they may still be blocked on
+    (let [left (concurrent/await-all [(:reader-done conn) (:err-done conn)]
+                                     drain-join-timeout-ms)]
+      (when-some [close-io! (:close-io! conn)]
+        (attempt #(close-io! {:drained? (empty? left)}))))
+    nil))
