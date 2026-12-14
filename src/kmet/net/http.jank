@@ -1,0 +1,287 @@
+(ns kmet.net.http
+  "Linux HTTP transport using curl through kmet.host.process. A streaming
+   response has a pull-based body: call read-chunk! until nil, or close! /
+   abort! to abandon it. Always close in a finally. Neither the response nor
+   the reader starts any background jank threads."
+  (:refer-clojure :exclude [get])
+  (:require [clojure.string :as str]
+            [kmet.host.concurrent :as concurrent]
+            [kmet.host.fs :as fs]
+            [kmet.host.process :as process]
+            [kmet.net.json :as json]))
+
+(cpp/raw "#include <cstdlib>
+#include <cerrno>
+#include <fstream>
+#include <string>
+#include <poll.h>
+namespace kmet::net::native_http {
+  inline std::string tempdir() {
+    char path[]{ \"/tmp/kmet-http-XXXXXX\" };
+    return mkdtemp(path) ? std::string{path} : std::string{};
+  }
+  inline bool write(std::string const &path, std::string const &contents) {
+    std::ofstream f{path, std::ios::binary};
+    f.write(contents.data(), contents.size());
+    f.close();
+    return bool(f);
+  }
+  inline std::string text(std::string const &path, long long limit) {
+    std::ifstream f{path, std::ios::binary};
+    std::string out;
+    char chunk[4096];
+    while(f && limit > 0) {
+      f.read(chunk, limit < sizeof chunk ? limit : sizeof chunk);
+      out.append(chunk, f.gcount());
+      limit -= f.gcount();
+    }
+    return out;
+  }
+  inline long long ready(long long fd) {
+    pollfd p{static_cast<int>(fd), POLLIN, 0};
+    int const n{poll(&p, 1, 25)};
+    if(n < 0 && errno == EINTR) return 0;
+    if(n < 0 || (p.revents & POLLNVAL)) return -1;
+    return n;
+  }
+}")
+
+(def ^:private transport (atom :platform))
+(defn get-transport [] @transport)
+(defn set-transport! [mode]
+  (when-not (contains? #{:platform :curl} mode)
+    (throw (ex-info "Unknown HTTP transport" {:transport mode})))
+  (reset! transport mode))
+
+(defn transport-error-message [e]
+  (ex-message e))
+
+(defn- fail! [message data]
+  (throw (ex-info (str "network error: " message) (assoc data :type :transport-error))))
+
+(defn- write-file! [path contents]
+  (when-not (cpp/kmet.net.native_http.write path contents)
+    (fail! "cannot write HTTP request file" {})))
+
+(defn- env-proxy-args [proxy]
+  (cond
+    (or (nil? proxy) (= :env proxy)) []
+    (= :none proxy) ["--proxy" ""]
+    (and (map? proxy) (seq (:url proxy))) ["--noproxy" ""]
+    :else (fail! "invalid HTTP proxy option (expected :env, :none or a map with :url)" {})))
+
+(defn- config-quote [s]
+  (str "\"" (str/escape s {\\ "\\\\" \" "\\\""}) "\""))
+
+(defn- header-line [[k v]]
+  (let [k (if (keyword? k) (name k) (str k))
+        v (str v)]
+    (when-not (and (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" k)
+                   (not (re-find #"[\r\n\x00]" v)))
+      (fail! "invalid HTTP request header" {}))
+    (if (empty? v) (str k ";") (str k ": " v))))
+
+(defn- configure! [opts dir]
+  (let [url (:url opts)
+        method (str/upper-case (name (or (:method opts) :get)))
+        follow? (not (contains? #{false :never} (:follow-redirects opts)))
+        head? (= "HEAD" method)
+        timeout (clojure.core/get opts :timeout 120000)
+        body (:body opts)
+        body (if (map? body) (json/generate-string body) body)
+        config (str dir "/request.conf")
+        input (str dir "/body")
+        proxy (:proxy opts)]
+    (when-not (and (string? url) (re-find #"^https?://" (str/lower-case url))
+                   (not (re-find #"[\r\n\x00]" url)))
+      (fail! "expected an HTTP(S) URL" {}))
+    (when-not (re-matches #"[!#$%&'*+.^_`|~0-9A-Z-]+" method)
+      (fail! "invalid HTTP method" {}))
+    (when-not (or (nil? body) (string? body))
+      (fail! "native HTTP body must be text or a JSON map" {}))
+    (write-file! config
+                 (str (apply str (map #(str "header = " (config-quote (header-line %)) "\n")
+                                      (:headers opts)))
+                      (when (and (map? proxy) (seq (:url proxy)))
+                        (let [proxy-url (:url proxy)]
+                          (when (re-find #"[\r\n\x00]" proxy-url)
+                            (fail! "invalid HTTP proxy URL" {}))
+                          (str "proxy = " (config-quote proxy-url) "\n")))
+                      (when (and (map? proxy) (:user proxy))
+                        (let [auth (str (:user proxy) ":" (:pass proxy))]
+                          (when (re-find #"[\r\n\x00]" auth)
+                            (fail! "invalid HTTP proxy credentials" {}))
+                          (str "proxy-user = " (config-quote auth) "\n")))))
+    (when (and (some? body) (not head?)) (write-file! input body))
+    (into (cond-> ["curl" "--disable" "--silent" "--show-error" "--no-buffer"
+                   "--globoff" "--compressed" "--suppress-connect-headers"
+                   "--proto" "=http,https" "--proto-redir" "=http,https"
+                   "--dump-header" (str dir "/headers") "--config" config]
+            follow? (conj "--location")
+            (and timeout (pos? timeout)) (conj "--max-time" (str (/ (double timeout) 1000.0)))
+            head? (conj "--head" "--output" "/dev/null")
+            (and (not head?) (or (not= "GET" method) (some? body))) (conj "--request" method)
+            (and (not head?) (some? body)) (conj "--data-binary" (str "@" input)))
+          (concat (env-proxy-args proxy) ["--url" url]))))
+
+(defn- parse-headers [text follow?]
+  ;; Only complete blocks. Skip 1xx and redirect hops; curl suppresses
+  ;; CONNECT headers itself. The last final block is the response.
+  (reduce
+   (fn [answer block]
+     (let [[line & fields] (str/split-lines block)
+           code (some-> (re-find #"^HTTP/\S+\s+(\d{3})(?:\s|$)" (or line "")) second parse-long)]
+       (if (and code (or (= 101 code) (>= code 200)))
+         (let [headers (reduce (fn [m field]
+                                 (if-let [[_ k v] (re-matches #"^([^:]+):\s*(.*)" field)]
+                                   (let [k (str/lower-case k)]
+                                     (if (contains? m k) (update m k str ", " v) (assoc m k v)))
+                                   m))
+                               {} fields)]
+           (if (and follow? (contains? #{301 302 303 307 308} code) (contains? headers "location"))
+             nil
+             {:status code :headers headers}))
+         answer)))
+   nil
+   (butlast (str/split text #"\r?\n\r?\n" -1))))
+
+(defn- pause! [] (concurrent/deref-signal (promise) nil 10))
+
+(defn- cancelled? [{:keys [cancel signal]}]
+  (or @cancel (and signal @signal)))
+
+(defn- finish! [{:keys [process dir finishing finished] :as stream} kill?]
+  ;; Only one owner waits/reaps or closes descriptors. close! requests
+  ;; cancellation and waits for the current reader to leave before cleanup.
+  (when (compare-and-set! finishing false true)
+    (try
+      (let [error (try
+                    (let [code (if kill? (process/destroy-tree! process) (process/wait! process))
+                          text (cpp/kmet.net.native_http.text (str dir "/stderr") 8192)]
+                      (when (and (not kill?) (not (zero? code)))
+                        (ex-info (str "network error: " (str/trim text))
+                                 {:type :transport-error :exit code :cause text})))
+                    (finally
+                      (process/close-streams! process)
+                      (fs/delete-tree dir)))]
+        (deliver finished error))
+      (finally
+        (when-not (realized? finished) (deliver finished nil)))))
+  @finished)
+
+(defn- throw-result! [error]
+  (when error (throw error)))
+
+(defn read-chunk!
+  "Read up to 8192 bytes from a native :stream body, or nil at EOF. Chunks
+   may split UTF-8 sequences. At most one reader per body. Throws on transport
+   failure, including timeouts and a truncated body."
+  [{:keys [process reading finished] :as stream}]
+  (when-not (compare-and-set! reading false true)
+    (throw (ex-info "HTTP stream already has a reader" {})))
+  (try
+    (loop []
+      (cond
+        (cancelled? stream) (throw-result! (finish! stream true))
+        (realized? finished) (throw-result! @finished)
+        :else
+        (let [n (cpp/kmet.net.native_http.ready (:out process))]
+          (cond
+            (neg? n) (do (finish! stream true) (fail! "cannot poll HTTP body" {}))
+            (zero? n) (recur)
+            :else (if-let [chunk (process/read-chunk! process :out)]
+                    chunk
+                    (throw-result! (finish! stream false)))))))
+    (finally (reset! reading false))))
+
+(defn close!
+  "Abandon a stream, reaping curl and removing its temporary files. Idempotent.
+   Read through EOF with read-chunk! to detect mid-stream transport errors."
+  [response]
+  (when-let [{:keys [cancel reading] :as stream} (:http/native response)]
+    ;; Signal first. The reader polls, so it leaves even when recv would block.
+    (reset! cancel true)
+    (loop []
+      (cond
+        (realized? (:finished stream)) nil
+        (compare-and-set! reading false true)
+        (try (finish! stream true) (finally (reset! reading false)))
+        :else (do (pause!) (recur)))))
+  nil)
+
+(defn abort! [response] (close! response))
+
+(defn- await-headers! [{:keys [process dir] :as stream} opts]
+  (let [timeout (:headers-timeout opts)
+        deadline (when timeout (+ (concurrent/monotonic-ms) timeout))
+        follow? (not (contains? #{false :never} (:follow-redirects opts)))]
+    (loop []
+      (when (cancelled? stream) (fail! "HTTP request cancelled" {:cancelled? true}))
+      (if-let [headers (parse-headers (cpp/kmet.net.native_http.text (str dir "/headers") 1048576) follow?)]
+        headers
+        (cond
+          (not (process/alive? process))
+          (do (throw-result! (finish! stream false)) (fail! "missing HTTP response headers" {}))
+          (and deadline (>= (concurrent/monotonic-ms) deadline))
+          (fail! "HTTP response headers timed out" {:timeout :headers})
+          :else (do (pause!) (recur)))))))
+
+(defn- collect-body [stream]
+  (loop [chunks []]
+    (if-let [chunk (read-chunk! stream)]
+      (recur (conj chunks chunk))
+      (if (cancelled? stream)
+        (fail! "HTTP request cancelled" {:cancelled? true})
+        (apply str chunks)))))
+
+(defn- request-in-dir [opts dir]
+  (let [argv (configure! opts dir)
+        p (process/start argv {:err (str dir "/stderr")})
+        stream {:process p :dir dir :signal (:signal opts) :cancel (atom false)
+                :reading (atom false) :finishing (atom false) :finished (promise)}
+        response {:http/native stream}]
+    (try
+      (let [{:keys [status] :as headers} (await-headers! stream opts)
+            throw? (and (>= status 400) (clojure.core/get opts :throw? true))]
+        (if (and (= :stream (:as opts)) (not throw?))
+          (assoc headers :body stream :http/native stream)
+          (let [body (collect-body stream)]
+            (if throw?
+              (throw (ex-info (str "HTTP " status ": " (subs body 0 (min 2000 (count body))))
+                              (assoc headers :body body :type :http-error)))
+              (assoc headers :body body)))))
+      (catch cpp/jank.runtime.object_ref e
+        (close! response)
+        (throw e))
+      (catch :default _
+        (close! response)
+        (fail! "HTTP transport failed" {})))))
+
+(defn request
+  "Perform an HTTP(S) request. Supports :as :string (default) or :stream,
+   :timeout (total milliseconds, default 120000, nil disables),
+   :headers-timeout, :throw?, :follow-redirects, :signal and :proxy."
+  [opts]
+  (when-not (contains? #{nil :string :stream} (:as opts))
+    (fail! "unsupported native HTTP response mode" {:as (:as opts)}))
+  (let [dir (cpp/kmet.net.native_http.tempdir)]
+    (when (empty? dir) (fail! "cannot create temporary HTTP directory" {}))
+    (try
+      (request-in-dir opts dir)
+      (catch cpp/jank.runtime.object_ref e
+        (fs/delete-tree dir)
+        (if (= :kmet.host.process/process-error (:type (ex-data e)))
+          (fail! "cannot start curl" {:cause e})
+          (throw e)))
+      (catch :default _
+        (fs/delete-tree dir)
+        (fail! "HTTP transport failed" {})))))
+
+(defn get [url opts] (request (assoc opts :url url :method :get)))
+(defn post [url opts] (request (assoc opts :url url :method :post)))
+
+(defn request-json
+  ([url] (request-json url {}))
+  ([url opts]
+   (let [r (request (assoc opts :url url :as :string :method (or (:method opts) :post)))]
+     (update r :body #(when (seq %) (json/parse-string % true))))))

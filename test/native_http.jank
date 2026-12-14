@@ -1,0 +1,121 @@
+(require '[clojure.string :as str]
+         '[clojure.test :as test :refer [deftest is]]
+         '[kmet.host.concurrent :as concurrent]
+         '[kmet.host.fs :as fs]
+         '[kmet.host.process :as process]
+         '[kmet.net.http :as http])
+
+(defn error-data [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(defn with-server [args f]
+  (let [p (process/start (into ["python3" "test/fixtures/native_http.py"] args)
+                         {:in :pipe :err :inherit})]
+    (try
+      (let [port (some-> (process/read-chunk! p :out) str/trim parse-long)]
+        (assert (pos? port))
+        (f port p))
+      (finally
+        (process/destroy-tree! p)
+        (process/close-streams! p)))))
+
+(defn at [port path] (str "http://127.0.0.1:" port path))
+(def opts {:proxy :none :headers-timeout 2000 :timeout 5000})
+
+(deftest buffered-requests
+  (with-server []
+    (fn [port _]
+      (let [r (http/get (at port "/ok") opts)]
+        (is (= 200 (:status r)))
+        (is (= "local, second" (get-in r [:headers "x-fixture"])))
+        (is (= "hello" (:body r))))
+      (is (= {:hello "世界"} (:body (http/request-json (at port "/echo")
+                                      (assoc opts :body {:hello "世界"})))))
+      (is (= 200 (:status (http/get (at port "/redirect") opts))))
+      (is (= 302 (:status (http/get (at port "/redirect") (assoc opts :follow-redirects :never)))))
+      (let [e (error-data #(http/get (at port "/failure") opts))]
+        (is (= :http-error (:type e)))
+        (is (= 503 (:status e)))
+        (is (= "unavailable" (:body e))))
+      (is (= 503 (:status (http/get (at port "/failure") (assoc opts :throw? false))))))))
+
+(deftest streamed-response-is-incremental
+  (with-server []
+    (fn [port server]
+      (let [r (http/get (at port "/stream") (assoc opts :as :stream))
+            body (:body r)]
+        (try
+          (is (= 200 (:status r)))
+          ;; The server deliberately cannot send the second half yet.
+          (is (= "first" (http/read-chunk! body)))
+          (process/write! server "!")
+          (is (= "second" (http/read-chunk! body)))
+          (is (nil? (http/read-chunk! body)))
+          (is (not (process/alive? (:process body))))
+          (is (not (fs/exists? (:dir body))))
+          (finally (http/close! r)))))))
+
+(deftest timeouts-and-failed-streams
+  (with-server []
+    (fn [port _]
+      (let [e (error-data #(http/get (at port "/slow-headers") (assoc opts :headers-timeout 40)))]
+        (is (= :transport-error (:type e)))
+        (is (= :headers (:timeout e))))
+      (doseq [[path timeout exit] [["/slow-body" 500 28] ["/truncated" 5000 18]]]
+        (let [r (http/get (at port path) (assoc opts :timeout timeout :as :stream))
+              body (:body r)]
+          (try
+            (is (string? (http/read-chunk! body)))
+            (let [e (error-data #(http/read-chunk! body))]
+              (is (= :transport-error (:type e)))
+              (is (= exit (:exit e))))
+            (is (not (process/alive? (:process body))))
+            (is (not (fs/exists? (:dir body))))
+            (finally (http/close! r))))))))
+
+(deftest cancellation-and-close-reap
+  (with-server []
+    (fn [port _]
+      (let [signal (atom false)
+            r (http/get (at port "/stream") (assoc opts :timeout nil :as :stream :signal signal))
+            body (:body r)]
+        (try
+          (is (= "first" (http/read-chunk! body)))
+          (let [entered (promise)
+                result (promise)
+                worker (concurrent/spawn #(do (deliver entered true)
+                                               (deliver result (http/read-chunk! body))))]
+            (try
+              (is (= {:status :done :value true} (concurrent/deref-signal entered nil 1000)))
+              (reset! signal true)
+              (is (= [] (concurrent/await-all [worker] 2000)))
+              (is (realized? result))
+              (is (= {:status :done :value nil} (concurrent/deref-signal result nil 10)))
+              (finally
+                (http/close! r)
+                (concurrent/await-all [worker] 2000))))
+          (is (not (process/alive? (:process body))))
+          (is (not (fs/exists? (:dir body))))
+          (is (nil? (http/abort! r)))
+          (finally (http/close! r)))))))
+
+(deftest rejects-an-untrusted-certificate
+  (let [tmp (cpp/kmet.net.native_http.tempdir)
+        cert (str tmp "/cert.pem")
+        key (str tmp "/key.pem")]
+    (try
+      (let [gen (process/sh ["openssl" "req" "-x509" "-newkey" "rsa:2048" "-nodes"
+                             "-days" "1" "-subj" "/CN=127.0.0.1"
+                             "-addext" "subjectAltName=IP:127.0.0.1"
+                             "-keyout" key "-out" cert])]
+        (assert (zero? (:exit gen)) (:err gen)))
+      (with-server [cert key]
+        (fn [port _]
+          (let [e (error-data #(http/get (str "https://127.0.0.1:" port "/ok") opts))]
+            (is (= :transport-error (:type e)))
+            (is (= 60 (:exit e))))))
+      (finally (fs/delete-tree tmp)))))
+
+(let [result (test/run-tests)]
+  (when-not (and (= 5 (:test result)) (test/successful? result))
+    (throw (ex-info "Native HTTP contract failed" result))))

@@ -53,6 +53,24 @@ writer supports `:indent`, `:escape-unicode`, `:escape-slash`,
 `:escape-js-separators`, `:key-fn` and `:value-fn`; JVM-specific hooks (such as
 Java date formatters and custom writer implementations) do not carry over.
 
+## ClojureNative HTTP (Linux)
+
+Both transport settings use `curl` on `PATH` via `kmet.host.process`. The
+transport handles only HTTP(S), verifies HTTPS certificates, and disables
+`.curlrc`. `:proxy :env` uses curl's environment rules; `:none` disables the
+proxy; an explicit map accepts `:url` and optional `:user`/`:pass`. Request
+bodies are strings or JSON maps; `:as` supports `:string` and `:stream`.
+
+Read a stream with `(http/read-chunk! (:body response))`. Chunks may split
+UTF-8; assemble them before decoding. Read through EOF to detect transport
+failures, and always call `(http/close! response)` in a `finally`. `close!`
+and `abort!` are idempotent and reap the child even when the body is stalled.
+Setting a request's cancel signal interrupts a pending header or body read.
+
+The local HTTP/TLS fixture needs Python 3 and OpenSSL:
+
+    jank --module-path src:test:../host/src run test/native_http.jank
+
 ## License
 
 Copyright © 2026 — present Marko Kocic <marko@euptera.com>
